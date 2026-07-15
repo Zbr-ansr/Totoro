@@ -7,6 +7,34 @@ function loadData() {
 }
 function saveData(data) {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+  if (cloudRef) cloudRef.set({ days: data }).catch(() => {});
+}
+
+// ---------- cloud sync (Firebase Firestore) ----------
+// Keeps the list in sync across every device using this exact config.
+// Replace the placeholder values below with your own Firebase project's
+// config: Firebase console → Project settings → Your apps → web app.
+const firebaseConfig = {
+  apiKey: "AIzaSyAaXLXZSngTLHr6-S6cR4tFSor9rWh8aJY",
+  authDomain: "totoro-sync.firebaseapp.com",
+  projectId: "totoro-sync",
+  storageBucket: "totoro-sync.firebasestorage.app",
+  messagingSenderId: "939434730810",
+  appId: "1:939434730810:web:242f8b27158e4b6932dc03"
+};
+// A random, unguessable ID for this shared list. The Firestore security
+// rule (see setup notes) only allows access to this exact document, so
+// this ID is effectively the "password" for the shared list.
+const LIST_ID = "afa62523-c587-42f7-b626-4b70908cff4c";
+
+let cloudRef = null;
+try {
+  firebase.initializeApp(firebaseConfig);
+  const db = firebase.firestore();
+  db.enablePersistence().catch(() => {}); // keeps working offline
+  cloudRef = db.collection('lists').doc(LIST_ID);
+} catch {
+  // Firebase isn't configured yet — the app still works locally on this device.
 }
 
 // ---------- date helpers ----------
@@ -283,6 +311,17 @@ nextBtn.addEventListener('click', () => {
 
 // ---------- boot ----------
 render();
+
+if (cloudRef) {
+  cloudRef.onSnapshot(snap => {
+    if (snap.exists) {
+      data = migrate(snap.data().days || {});
+    } else {
+      cloudRef.set({ days: data }).catch(() => {}); // first ever sync, seed the doc
+    }
+    render();
+  });
+}
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
