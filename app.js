@@ -91,6 +91,70 @@ function highlight(text) {
   return out;
 }
 
+// ---------- schedule parsing (for chronological ordering) ----------
+// Reads whatever date/time a task mentions and turns it into a single
+// comparable timestamp, so tasks can be sorted the way they'd actually
+// happen in a day, regardless of the order they were typed in.
+function parseTimeString(s) {
+  const m = s.trim().toLowerCase().match(/^(\d{1,2})(?::(\d{2}))?\s?(am|pm)?$/);
+  if (!m) return null;
+  let h = parseInt(m[1], 10);
+  const min = m[2] ? parseInt(m[2], 10) : 0;
+  if (m[3] === 'pm' && h < 12) h += 12;
+  if (m[3] === 'am' && h === 12) h = 0;
+  return { h, m: min };
+}
+
+function resolveDateString(str, originKey) {
+  str = str.trim().toLowerCase();
+  const origin = keyToDate(originKey);
+  origin.setHours(0, 0, 0, 0);
+
+  if (str === 'today' || str === 'tonight' || str === 'tonite') return origin;
+  if (str === 'tomorrow') { const d = new Date(origin); d.setDate(d.getDate() + 1); return d; }
+  if (str === 'yesterday') { const d = new Date(origin); d.setDate(d.getDate() - 1); return d; }
+
+  const weekdays = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };
+  const wd = str.match(/^(sun|mon|tue|wed|thu|fri|sat)/);
+  if (wd && !/\d/.test(str)) {
+    const d = new Date(origin);
+    d.setDate(d.getDate() + ((weekdays[wd[1]] - d.getDay() + 7) % 7));
+    return d;
+  }
+
+  const months = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+  const mo = str.match(/^([a-z]{3,9})\.?\s?(\d{1,2})?/);
+  if (mo && months[mo[1].slice(0, 3)] !== undefined) {
+    const day = mo[2] ? parseInt(mo[2], 10) : origin.getDate();
+    const d = new Date(origin.getFullYear(), months[mo[1].slice(0, 3)], day);
+    if (d < origin) d.setFullYear(d.getFullYear() + 1);
+    return d;
+  }
+
+  const num = str.match(/^(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?$/);
+  if (num) {
+    const mo2 = parseInt(num[1], 10) - 1, day2 = parseInt(num[2], 10);
+    const year = num[3] ? (num[3].length === 2 ? 2000 + parseInt(num[3], 10) : parseInt(num[3], 10)) : origin.getFullYear();
+    const d = new Date(year, mo2, day2);
+    if (!num[3] && d < origin) d.setFullYear(d.getFullYear() + 1);
+    return d;
+  }
+  return null;
+}
+
+// Returns a timestamp if the task mentions a date and/or time, else null
+// (unscheduled tasks sort after scheduled ones, in the order added).
+function scheduleValue(task) {
+  const timeMatch = [...task.text.matchAll(timeRegex)][0];
+  const dateMatch = [...task.text.matchAll(dateRegex)][0];
+  const time = timeMatch ? parseTimeString(timeMatch[0]) : null;
+  const date = dateMatch ? resolveDateString(dateMatch[0], task.originDate) : null;
+  if (!time && !date) return null;
+  const base = date ? new Date(date) : keyToDate(task.originDate);
+  base.setHours(time ? time.h : 0, time ? time.m : 0, 0, 0);
+  return base.getTime();
+}
+
 // ---------- app state ----------
 let data = migrate(loadData());
 let viewingKey = todayKey();
@@ -116,8 +180,13 @@ function tierOf(t, viewKey) {
 function render() {
   const tasks = data[viewingKey] || [];
   const sorted = [...tasks].sort((a, b) => {
-    const diff = tierOf(a, viewingKey) - tierOf(b, viewingKey);
-    return diff !== 0 ? diff : a.createdAt - b.createdAt;
+    const tierDiff = tierOf(a, viewingKey) - tierOf(b, viewingKey);
+    if (tierDiff !== 0) return tierDiff;
+    const av = scheduleValue(a), bv = scheduleValue(b);
+    if (av !== null && bv !== null) return av - bv;
+    if (av !== null) return -1;
+    if (bv !== null) return 1;
+    return a.createdAt - b.createdAt;
   });
 
   dateStamp.textContent = longHeader(viewingKey);

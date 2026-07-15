@@ -1,6 +1,6 @@
 {
-  "name": "Daily Todo",
-  "short_name": "Todo",
+  "name": "Totoro",
+  "short_name": "Totoro",
   "description": "A daily checklist that carries unfinished tasks forward.",
   "start_url": "./index.html",
   "scope": "./",

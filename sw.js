@@ -1,4 +1,4 @@
-const CACHE_NAME = 'daily-todo-v1';
+const CACHE_NAME = 'totoro-v2';
 const CORE_FILES = [
   './',
   './index.html',
