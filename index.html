@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1F2937">
+<title>Daily Todo</title>
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<style>
+  :root{
+    --bg:#FAFAF7;
+    --card:#FFFFFF;
+    --ink:#1F2937;
+    --ink-soft:#6B7280;
+    --rule:#E5E1D8;
+    --priority:#B23A2E;
+    --priority-bg:#FBEAE7;
+    --migrated:#4C5B72;
+    --migrated-bg:#EEF1F4;
+    --hl-time:#8A6210;
+    --hl-date:#2F6F4F;
+    --done:#9CA3AF;
+  }
+  *{box-sizing:border-box;}
+  html,body{height:100%;}
+  body{
+    margin:0;
+    background:var(--bg);
+    color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    display:flex;
+    flex-direction:column;
+    height:100dvh;
+    overflow:hidden;
+  }
+
+  /* header */
+  header{
+    flex:none;
+    padding:calc(env(safe-area-inset-top) + 14px) 16px 12px;
+    background:var(--bg);
+    border-bottom:1px solid var(--rule);
+  }
+  .nav{
+    display:flex;
+    align-items:center;
+    justify-content:space-between;
+  }
+  .nav button{
+    background:none;
+    border:none;
+    font-size:20px;
+    color:var(--ink-soft);
+    padding:6px 10px;
+    cursor:pointer;
+    line-height:1;
+  }
+  .nav button:disabled{opacity:0.25; cursor:default;}
+  .date-stamp{
+    font-weight:700;
+    font-size:15px;
+    letter-spacing:0.14em;
+    text-transform:uppercase;
+    text-align:center;
+  }
+  .date-sub{
+    text-align:center;
+    font-size:12px;
+    color:var(--ink-soft);
+    margin-top:2px;
+    letter-spacing:0.02em;
+  }
+
+  /* list */
+  main{
+    flex:1;
+    overflow-y:auto;
+    -webkit-overflow-scrolling:touch;
+    padding:8px 16px 16px;
+  }
+  ul{list-style:none; margin:0; padding:0;}
+  .task{
+    display:flex;
+    align-items:flex-start;
+    gap:10px;
+    padding:11px 10px;
+    margin-bottom:6px;
+    background:var(--card);
+    border-radius:10px;
+    border-left:3px solid transparent;
+  }
+  .task.priority{ border-left-color:var(--priority); background:var(--priority-bg); }
+  .task.migrated{ border-left:3px dashed var(--migrated); background:var(--migrated-bg); }
+  .task.migrated.priority{ border-left:3px dashed var(--priority); }
+
+  .check{
+    flex:none;
+    width:20px; height:20px;
+    margin-top:1px;
+    border-radius:6px;
+    border:2px solid var(--ink-soft);
+    background:none;
+    cursor:pointer;
+    position:relative;
+  }
+  .task.done .check{ background:var(--hl-date); border-color:var(--hl-date); }
+  .task.done .check::after{
+    content:"";
+    position:absolute; left:5px; top:1px;
+    width:5px; height:9px;
+    border:solid var(--card);
+    border-width:0 2px 2px 0;
+    transform:rotate(40deg);
+  }
+
+  .text{
+    flex:1;
+    font-size:15px;
+    line-height:1.4;
+    word-break:break-word;
+    padding-top:1px;
+  }
+  .task.done .text{ color:var(--done); text-decoration:line-through; }
+
+  .badge{
+    flex:none;
+    font-size:10px;
+    font-weight:600;
+    letter-spacing:0.03em;
+    color:var(--migrated);
+    background:rgba(76,91,114,0.1);
+    padding:3px 6px;
+    border-radius:5px;
+    white-space:nowrap;
+    margin-top:1px;
+  }
+
+  .del{
+    flex:none;
+    background:none;
+    border:none;
+    color:var(--ink-soft);
+    font-size:16px;
+    cursor:pointer;
+    padding:0 2px;
+    line-height:1;
+  }
+
+  .hl-time{ color:var(--hl-time); font-weight:600; }
+  .hl-date{ color:var(--hl-date); font-weight:600; }
+
+  .empty{
+    text-align:center;
+    color:var(--ink-soft);
+    font-size:13px;
+    padding:40px 20px;
+  }
+  .history-note{
+    text-align:center;
+    color:var(--ink-soft);
+    font-size:12px;
+    padding:10px 0 2px;
+  }
+
+  /* add bar */
+  footer{
+    flex:none;
+    padding:10px 12px calc(env(safe-area-inset-bottom) + 10px);
+    background:var(--bg);
+    border-top:1px solid var(--rule);
+  }
+  #addForm{
+    display:flex;
+    gap:8px;
+    align-items:center;
+  }
+  #priorityToggle{
+    flex:none;
+    width:40px; height:40px;
+    border-radius:10px;
+    border:1px solid var(--rule);
+    background:var(--card);
+    color:var(--priority);
+    font-size:16px;
+    font-weight:700;
+    cursor:pointer;
+  }
+  #priorityToggle.active{
+    background:var(--priority);
+    color:#fff;
+    border-color:var(--priority);
+  }
+  #taskInput{
+    flex:1;
+    min-width:0;
+    height:40px;
+    padding:0 12px;
+    border-radius:10px;
+    border:1px solid var(--rule);
+    background:var(--card);
+    font-size:15px;
+    color:var(--ink);
+  }
+  #taskInput:focus{ outline:2px solid var(--migrated); outline-offset:-1px; }
+  #addBtn{
+    flex:none;
+    width:40px; height:40px;
+    border-radius:10px;
+    border:none;
+    background:var(--ink);
+    color:#fff;
+    font-size:20px;
+    cursor:pointer;
+  }
+  #priorityToggle:focus-visible, #addBtn:focus-visible, .nav button:focus-visible{
+    outline:2px solid var(--migrated); outline-offset:2px;
+  }
+
+  @media (prefers-reduced-motion:no-preference){
+    .task{ transition:background-color 0.15s ease; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="nav">
+    <button id="prevBtn" aria-label="Previous day">‹</button>
+    <div>
+      <div class="date-stamp" id="dateStamp">—</div>
+      <div class="date-sub" id="dateSub"></div>
+    </div>
+    <button id="nextBtn" aria-label="Next day">›</button>
+  </div>
+</header>
+
+<main>
+  <ul id="list"></ul>
+</main>
+
+<footer id="addBar">
+  <form id="addForm">
+    <button type="button" id="priorityToggle" aria-label="Mark as priority" aria-pressed="false">!</button>
+    <input type="text" id="taskInput" placeholder="Add a task…" autocomplete="off" maxlength="200">
+    <button type="submit" id="addBtn" aria-label="Add task">+</button>
+  </form>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>
