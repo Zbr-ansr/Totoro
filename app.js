@@ -68,7 +68,7 @@ function shortDate(key) {
 // Any unfinished task from a previous day physically moves into today's
 // list. Its original creation date (task.originDate) never changes, so we
 // can always tell it apart from a task actually created today.
-function migrate(data) {
+function migrateInPlace(data) {
   const today = todayKey();
   if (!data[today]) data[today] = [];
   Object.keys(data)
@@ -82,6 +82,13 @@ function migrate(data) {
       });
       data[k] = finished;
     });
+  return data;
+}
+// Same as above, but also persists the result (local + cloud). Only call
+// this once we actually know what the source of truth is — never on the
+// very first, unconfirmed local read (see boot section).
+function migrate(data) {
+  data = migrateInPlace(data);
   saveData(data);
   return data;
 }
@@ -184,7 +191,10 @@ function scheduleValue(task) {
 }
 
 // ---------- app state ----------
-let data = migrate(loadData());
+// Only migrate in-place for this first paint — do NOT push to cloud yet.
+// We haven't heard from Firestore at all at this point, so pushing here
+// would overwrite another device's data with this device's stale copy.
+let data = migrateInPlace(loadData());
 let viewingKey = todayKey();
 let priorityActive = false;
 
@@ -314,11 +324,10 @@ render();
 
 if (cloudRef) {
   cloudRef.onSnapshot(snap => {
-    if (snap.exists) {
-      data = migrate(snap.data().days || {});
-    } else {
-      cloudRef.set({ days: data }).catch(() => {}); // first ever sync, seed the doc
-    }
+    // If the cloud already has a list, it's the source of truth — take it
+    // and re-render. Only if truly nothing exists yet does this device's
+    // local copy become the seed (first-ever use, on any device).
+    data = snap.exists ? migrate(snap.data().days || {}) : migrate(data);
     render();
   });
 }
