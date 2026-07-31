@@ -1,19 +1,12 @@
-// ---------- storage ----------
-const STORAGE_KEY = 'dailyTodoData';
+// ===================================================================
+// Totoro — daily checklist with 2-device sync via Firebase Firestore
+// ===================================================================
 
-function loadData() {
-  try { return JSON.parse(localStorage.getItem(STORAGE_KEY)) || {}; }
-  catch { return {}; }
-}
-function saveData(data) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-  if (cloudRef) cloudRef.set({ days: data }).catch(() => {});
-}
-
-// ---------- cloud sync (Firebase Firestore) ----------
-// Keeps the list in sync across every device using this exact config.
-// Replace the placeholder values below with your own Firebase project's
-// config: Firebase console → Project settings → Your apps → web app.
+// ---------- firebase setup ----------
+// Paste your Firebase project's config here (Firebase console > Project
+// settings > General > Your apps > SDK setup and configuration).
+// This is safe to keep in client code — it is not a secret. The Firestore
+// security rule scoped to LIST_ID is what actually restricts access.
 const firebaseConfig = {
   apiKey: "AIzaSyAaXLXZSngTLHr6-S6cR4tFSor9rWh8aJY",
   authDomain: "totoro-sync.firebaseapp.com",
@@ -22,19 +15,30 @@ const firebaseConfig = {
   messagingSenderId: "939434730810",
   appId: "1:939434730810:web:242f8b27158e4b6932dc03"
 };
-// A random, unguessable ID for this shared list. The Firestore security
-// rule (see setup notes) only allows access to this exact document, so
-// this ID is effectively the "password" for the shared list.
 const LIST_ID = "afa62523-c587-42f7-b626-4b70908cff4c";
 
-let cloudRef = null;
-try {
-  firebase.initializeApp(firebaseConfig);
-  const db = firebase.firestore();
-  db.enablePersistence().catch(() => {}); // keeps working offline
-  cloudRef = db.collection('lists').doc(LIST_ID);
-} catch {
-  // Firebase isn't configured yet — the app still works locally on this device.
+firebase.initializeApp(firebaseConfig);
+const db = firebase.firestore();
+db.enablePersistence().catch(() => {
+  // Fails if multiple tabs are open or the browser doesn't support it —
+  // the app still works, it just won't cache Firestore data across restarts.
+});
+const listDocRef = db.collection('lists').doc(LIST_ID);
+
+// ---------- local cache (flat task map) ----------
+// Every task is stored once, keyed by id, instead of nested in per-day
+// arrays. This is the key structural change: arrays can't be merged safely
+// (two devices editing different tasks in the same array produce a
+// conflict), but individual records keyed by id + a modified timestamp can.
+const LOCAL_KEY = 'totoroTasksV2';
+const MIGRATION_KEY = 'totoroLastMigrated';
+
+function loadLocalTasks() {
+  try { return JSON.parse(localStorage.getItem(LOCAL_KEY)) || {}; }
+  catch { return {}; }
+}
+function saveLocalTasks(tasks) {
+  localStorage.setItem(LOCAL_KEY, JSON.stringify(tasks));
 }
 
 // ---------- date helpers ----------
@@ -64,33 +68,98 @@ function shortDate(key) {
   return `${MONTHS[d.getMonth()]} ${d.getDate()}`;
 }
 
-// ---------- migration ----------
-// Any unfinished task from a previous day physically moves into today's
-// list. Its original creation date (task.originDate) never changes, so we
-// can always tell it apart from a task actually created today.
-function migrateInPlace(data) {
-  const today = todayKey();
-  if (!data[today]) data[today] = [];
-  Object.keys(data)
-    .filter(k => k < today)
-    .sort()
-    .forEach(k => {
-      const finished = [];
-      data[k].forEach(t => {
-        if (t.done) finished.push(t);
-        else data[today].push(t);
-      });
-      data[k] = finished;
-    });
-  return data;
+// ---------- flat map <-> day-bucketed view ----------
+// task shape: { id, text, priority, done, deleted,
+//               originDate (immutable, day it was created — used for the
+//                 "migrated from" badge and schedule fallback),
+//               bucketDate (day it's currently filed under — this is what
+//                 moves when a task migrates),
+//               createdAt, modifiedAt }
+
+function deriveDayBuckets(tasks) {
+  const buckets = {};
+  Object.values(tasks).forEach(t => {
+    if (t.deleted) return;
+    if (!buckets[t.bucketDate]) buckets[t.bucketDate] = [];
+    buckets[t.bucketDate].push(t);
+  });
+  return buckets;
 }
-// Same as above, but also persists the result (local + cloud). Only call
-// this once we actually know what the source of truth is — never on the
-// very first, unconfirmed local read (see boot section).
-function migrate(data) {
-  data = migrateInPlace(data);
-  saveData(data);
-  return data;
+
+// ---------- migration ----------
+// Unfinished tasks physically move (bucketDate) into today. Finished tasks
+// never move. This must hold even right after a merge with the other
+// device's data, which is why it only ever runs against the merged map,
+// gated below, and never against a raw/possibly-stale remote snapshot.
+function applyMigration(tasks, today) {
+  let changed = false;
+  Object.values(tasks).forEach(t => {
+    if (t.deleted) return;
+    if (t.bucketDate < today && !t.done) {
+      t.bucketDate = today;
+      t.modifiedAt = Date.now();
+      changed = true;
+    }
+  });
+  return changed;
+}
+
+// Keeps the synced document small: drop completed tasks and deleted
+// tombstones once they're more than 14 days old.
+function pruneOld(tasks, today) {
+  const cutoffDay = addDays(today, -14);
+  const cutoffMs = Date.now() - 14 * 24 * 60 * 60 * 1000;
+  let changed = false;
+  Object.keys(tasks).forEach(id => {
+    const t = tasks[id];
+    const doneAndOld = t.done && !t.deleted && t.bucketDate < cutoffDay;
+    const staleTombstone = t.deleted && t.modifiedAt < cutoffMs;
+    if (doneAndOld || staleTombstone) {
+      delete tasks[id];
+      changed = true;
+    }
+  });
+  return changed;
+}
+
+// Local-only, instant-paint pass — no cloud read or write, so it can never
+// overwrite the other device's data. Safe to call on every boot before the
+// network has responded at all.
+function migrateInPlace() {
+  const tasks = loadLocalTasks();
+  applyMigration(tasks, todayKey());
+  saveLocalTasks(tasks);
+  return tasks;
+}
+
+// Runs the "official" migration + prune at most once per calendar day per
+// device, and only against a confirmed server-fresh merge — see
+// subscribeToServer(). This is what stops a delayed/stale sync event from
+// re-triggering migration logic on data that looks older than it is.
+function maybeRunMigrationAndPrune(tasks) {
+  const today = todayKey();
+  if (localStorage.getItem(MIGRATION_KEY) === today) return false;
+  const a = applyMigration(tasks, today);
+  const b = pruneOld(tasks, today);
+  localStorage.setItem(MIGRATION_KEY, today);
+  return a || b;
+}
+
+// ---------- merge ----------
+// Last-write-wins PER TASK (by modifiedAt), never per document. This is the
+// actual fix for devices overwriting each other: a whole-document overwrite
+// throws away anything the other device did since its last sync; this only
+// ever replaces a single task with a newer version of that same task, and
+// keeps every task the other side doesn't know about yet.
+function mergeTaskMaps(a, b) {
+  const merged = {};
+  const ids = new Set([...Object.keys(a), ...Object.keys(b)]);
+  ids.forEach(id => {
+    const x = a[id], y = b[id];
+    if (x && y) merged[id] = (x.modifiedAt >= y.modifiedAt) ? x : y;
+    else merged[id] = x || y;
+  });
+  return merged;
 }
 
 // ---------- highlighting ----------
@@ -127,9 +196,6 @@ function highlight(text) {
 }
 
 // ---------- schedule parsing (for chronological ordering) ----------
-// Reads whatever date/time a task mentions and turns it into a single
-// comparable timestamp, so tasks can be sorted the way they'd actually
-// happen in a day, regardless of the order they were typed in.
 function parseTimeString(s) {
   const m = s.trim().toLowerCase().match(/^(\d{1,2})(?::(\d{2}))?\s?(am|pm)?$/);
   if (!m) return null;
@@ -177,8 +243,6 @@ function resolveDateString(str, originKey) {
   return null;
 }
 
-// Returns a timestamp if the task mentions a date and/or time, else null
-// (unscheduled tasks sort after scheduled ones, in the order added).
 function scheduleValue(task) {
   const timeMatch = [...task.text.matchAll(timeRegex)][0];
   const dateMatch = [...task.text.matchAll(dateRegex)][0];
@@ -191,10 +255,8 @@ function scheduleValue(task) {
 }
 
 // ---------- app state ----------
-// Only migrate in-place for this first paint — do NOT push to cloud yet.
-// We haven't heard from Firestore at all at this point, so pushing here
-// would overwrite another device's data with this device's stale copy.
-let data = migrateInPlace(loadData());
+let tasksMap = migrateInPlace();       // flat map — source of truth
+let data = deriveDayBuckets(tasksMap); // derived day-bucketed view for rendering
 let viewingKey = todayKey();
 let priorityActive = false;
 
@@ -211,7 +273,7 @@ const priorityToggle = document.getElementById('priorityToggle');
 
 // tier 0 = today's priority tasks, 1 = migrated tasks, 2 = today's normal tasks
 function tierOf(t, viewKey) {
-  if (t.originDate !== viewKey) return 1;
+  if (t.bucketDate !== viewKey) return 1;
   return t.priority ? 0 : 2;
 }
 
@@ -245,7 +307,7 @@ function render() {
 }
 
 function rowHtml(t) {
-  const migrated = t.originDate !== viewingKey;
+  const migrated = t.bucketDate !== viewingKey;
   const classes = ['task'];
   if (t.done) classes.push('done');
   if (t.priority) classes.push('priority');
@@ -260,31 +322,106 @@ function rowHtml(t) {
 }
 
 // ---------- actions ----------
+// Every action updates the local flat map + localStorage + UI immediately
+// (so the app never waits on the network to feel responsive), then
+// schedules a debounced, merge-based push to Firestore.
 function addTask(text, priority) {
   const key = todayKey();
-  if (!data[key]) data[key] = [];
-  data[key].push({
-    id: crypto.randomUUID(),
-    text,
-    priority,
-    done: false,
-    originDate: key,
-    createdAt: Date.now()
-  });
-  saveData(data);
-  render();
+  const id = crypto.randomUUID();
+  const now = Date.now();
+  tasksMap[id] = {
+    id, text, priority, done: false, deleted: false,
+    originDate: key, bucketDate: key,
+    createdAt: now, modifiedAt: now
+  };
+  commitLocal();
 }
 
 function toggleDone(id) {
-  const list = data[viewingKey] || [];
-  const t = list.find(t => t.id === id);
-  if (t) { t.done = !t.done; saveData(data); render(); }
+  const t = tasksMap[id];
+  if (!t) return;
+  t.done = !t.done;
+  t.modifiedAt = Date.now();
+  commitLocal();
 }
 
 function deleteTask(id) {
-  data[viewingKey] = (data[viewingKey] || []).filter(t => t.id !== id);
-  saveData(data);
+  const t = tasksMap[id];
+  if (!t) return;
+  // Tombstone rather than remove outright — a hard delete can't be merged
+  // safely (the other device would just re-add it back thinking it's new).
+  t.deleted = true;
+  t.modifiedAt = Date.now();
+  commitLocal();
+}
+
+function commitLocal() {
+  saveLocalTasks(tasksMap);
+  data = deriveDayBuckets(tasksMap);
   render();
+  schedulePush();
+}
+
+// ---------- sync ----------
+let pushTimer = null;
+function schedulePush() {
+  clearTimeout(pushTimer);
+  pushTimer = setTimeout(pushToServer, 500);
+}
+
+// Flush any pending push immediately if the app is backgrounded/closed, so
+// a task added right before switching apps doesn't just sit unsynced.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && pushTimer) {
+    clearTimeout(pushTimer);
+    pushToServer();
+  }
+});
+
+// Merge-based write: reads whatever is currently on the server inside a
+// transaction, merges it with the local map (per task, newest wins), and
+// writes the merged result back. This can never silently discard the other
+// device's changes the way a plain "set(localData)" would.
+function pushToServer() {
+  db.runTransaction(async (tx) => {
+    const snap = await tx.get(listDocRef);
+    const remote = (snap.exists && snap.data().tasks) || {};
+    const merged = mergeTaskMaps(tasksMap, remote);
+    tx.set(listDocRef, { tasks: merged, updatedAt: Date.now() });
+  }).catch(err => console.error('Totoro sync: push failed', err));
+}
+
+function subscribeToServer() {
+  listDocRef.onSnapshot(snap => {
+    if (!snap.exists) {
+      // Nothing on the server yet — seed it, but only once we're sure this
+      // isn't just a stale local guess before the first real read landed.
+      if (!snap.metadata.fromCache) schedulePush();
+      return;
+    }
+
+    const remote = snap.data().tasks || {};
+    tasksMap = mergeTaskMaps(tasksMap, remote);
+    saveLocalTasks(tasksMap);
+    data = deriveDayBuckets(tasksMap);
+    render();
+
+    // Only ever migrate/prune (i.e. only ever decide a task should move
+    // days or be dropped) once this snapshot is confirmed to be the real,
+    // current server state — never on a possibly-stale cached snapshot.
+    // This is what stops completed tasks from getting caught up in
+    // migration: a stale snapshot can no longer make a task look
+    // unfinished again, because merge already prefers whichever copy has
+    // the newer modifiedAt.
+    if (!snap.metadata.fromCache) {
+      if (maybeRunMigrationAndPrune(tasksMap)) {
+        saveLocalTasks(tasksMap);
+        data = deriveDayBuckets(tasksMap);
+        render();
+        schedulePush();
+      }
+    }
+  }, err => console.error('Totoro sync: listener error', err));
 }
 
 // ---------- events ----------
@@ -321,19 +458,20 @@ nextBtn.addEventListener('click', () => {
 
 // ---------- boot ----------
 render();
-
-if (cloudRef) {
-  cloudRef.onSnapshot(snap => {
-    // If the cloud already has a list, it's the source of truth — take it
-    // and re-render. Only if truly nothing exists yet does this device's
-    // local copy become the seed (first-ever use, on any device).
-    data = snap.exists ? migrate(snap.data().days || {}) : migrate(data);
-    render();
-  });
-}
+subscribeToServer();
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('sw.js').catch(() => {});
+    navigator.serviceWorker.register('sw.js').then(reg => {
+      reg.update();
+    }).catch(() => {});
+  });
+  // Reload once the new service worker actually takes control, so a fresh
+  // deploy applies on next open instead of needing a manual reinstall.
+  let refreshed = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (refreshed) return;
+    refreshed = true;
+    window.location.reload();
   });
 }

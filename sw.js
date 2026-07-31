@@ -1,4 +1,4 @@
-const CACHE_NAME = 'totoro-v3';
+const CACHE_NAME = 'totoro-v6';
 const CORE_FILES = [
   './',
   './index.html',
