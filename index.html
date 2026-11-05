@@ -172,11 +172,7 @@
     background:var(--bg);
     border-top:1px solid var(--rule);
   }
-  #addForm{
-    display:flex;
-    gap:8px;
-    align-items:center;
-  }
+  #addForm{ display:block; }
   #priorityToggle{
     flex:none;
     width:40px; height:40px;
@@ -205,7 +201,7 @@
     color:var(--ink);
   }
   #taskInput:focus{ outline:2px solid var(--migrated); outline-offset:-1px; }
-  #addBtn{
+  #micBtn{
     flex:none;
     width:40px; height:40px;
     border-radius:10px;
@@ -214,8 +210,30 @@
     color:#fff;
     font-size:20px;
     cursor:pointer;
+    display:flex; align-items:center; justify-content:center;
   }
-  #priorityToggle:focus-visible, #addBtn:focus-visible, .nav button:focus-visible{
+  #micBtn svg{ width:20px; height:20px; }
+  #micBtn.listening{ background:var(--priority); animation:pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse{ 0%,100%{ box-shadow:0 0 0 0 rgba(178,58,46,0.5); } 50%{ box-shadow:0 0 0 8px rgba(178,58,46,0); } }
+
+  /* add-task pop-up */
+  #confirmAdd{
+    display:flex; align-items:center; gap:10px;
+    width:100%;
+    margin-bottom:8px;
+    padding:10px 12px;
+    border:none; border-radius:10px;
+    background:var(--ink); color:#fff;
+    font-size:14px; text-align:left;
+    cursor:pointer;
+  }
+  #confirmAdd[hidden]{ display:none; }
+  #confirmAdd.priority{ background:var(--priority); }
+  #confirmAdd .ca-label{ flex:none; font-weight:700; font-size:12px; letter-spacing:0.06em; text-transform:uppercase; opacity:0.85; }
+  #confirmAdd .ca-text{ flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #confirmAdd .hl-time{ color:#FCD34D; }
+  #confirmAdd .hl-date{ color:#86EFAC; }
+  #priorityToggle:focus-visible, #micBtn:focus-visible, .nav button:focus-visible{
     outline:2px solid var(--migrated); outline-offset:2px;
   }
 
@@ -243,9 +261,12 @@
 
 <footer id="addBar">
   <form id="addForm">
-    <button type="button" id="priorityToggle" aria-label="Mark as priority" aria-pressed="false">!</button>
-    <input type="text" id="taskInput" placeholder="Add a task…" autocomplete="off" maxlength="200">
-    <button type="submit" id="addBtn" aria-label="Add task">+</button>
+    <button type="submit" id="confirmAdd" hidden><span class="ca-label">+ Add</span><span class="ca-text"></span></button>
+    <div id="addRow" style="display:flex;gap:8px;align-items:center;">
+      <button type="button" id="priorityToggle" aria-label="Mark as priority" aria-pressed="false">!</button>
+      <input type="text" id="taskInput" placeholder="Type or tap the mic…" autocomplete="off" maxlength="200">
+      <button type="button" id="micBtn" aria-label="Speak a task"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="22"/></svg></button>
+    </div>
   </form>
 </footer>
 

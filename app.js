@@ -168,7 +168,7 @@ function escapeHtml(s) {
 }
 
 const DATE_WORDS = 'today|tomorrow|tonight|tonite|yesterday|mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?';
-const dateRegex = new RegExp(`\\b(?:${DATE_WORDS})\\b(?:\\s+\\d{1,2}(?:st|nd|rd|th)?)?|\\b\\d{1,2}\\/\\d{1,2}(?:\\/\\d{2,4})?\\b`, 'gi');
+const dateRegex = new RegExp(`\\b(?:${DATE_WORDS})\\b(?:\\s+\\d{1,2}(?:st|nd|rd|th)?\\b(?!\\s?(?:am|pm)|:))?|\\b\\d{1,2}\\/\\d{1,2}(?:\\/\\d{2,4})?\\b`, 'gi');
 const timeRegex = /\b(?:[01]?\d|2[0-3]):[0-5]\d\s?(?:am|pm)?\b|\b(?:1[0-2]|0?[1-9])(?::[0-5]\d)?\s?(?:am|pm)\b/gi;
 
 function highlight(text) {
@@ -270,6 +270,9 @@ const addBar = document.getElementById('addBar');
 const addForm = document.getElementById('addForm');
 const taskInput = document.getElementById('taskInput');
 const priorityToggle = document.getElementById('priorityToggle');
+const micBtn = document.getElementById('micBtn');
+const confirmAdd = document.getElementById('confirmAdd');
+const confirmText = confirmAdd.querySelector('.ca-text');
 
 // tier 0 = today's priority tasks, 1 = migrated tasks, 2 = today's normal tasks
 function tierOf(t, viewKey) {
@@ -437,10 +440,67 @@ priorityToggle.addEventListener('click', () => {
   priorityActive = !priorityActive;
   priorityToggle.classList.toggle('active', priorityActive);
   priorityToggle.setAttribute('aria-pressed', String(priorityActive));
+  updateConfirm();
 });
+
+// ---------- add-task pop-up ----------
+// Appears above the input whenever there is text (typed or spoken) and the
+// mic is not mid-recording. Shows a highlighted preview; tapping it adds.
+function updateConfirm() {
+  const text = taskInput.value.trim();
+  confirmAdd.hidden = !text || listening;
+  confirmAdd.classList.toggle('priority', priorityActive);
+  confirmText.innerHTML = highlight(text);
+}
+taskInput.addEventListener('input', updateConfirm);
+
+// ---------- voice input (Web Speech API) ----------
+const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+let recog = null;
+let listening = false;
+
+function startListening() {
+  recog = new SpeechRec();
+  recog.lang = 'en-IN';
+  recog.interimResults = true;
+  recog.continuous = false;
+  const base = taskInput.value.trim();
+  recog.onresult = e => {
+    let spoken = '';
+    for (const r of e.results) spoken += r[0].transcript;
+    taskInput.value = (base ? base + ' ' : '') + spoken.trim();
+  };
+  recog.onerror = e => {
+    if (e.error === 'not-allowed') taskInput.placeholder = 'Mic blocked — allow it in site settings';
+    else if (e.error === 'network') taskInput.placeholder = 'Voice needs internet — type instead';
+  };
+  recog.onend = () => {
+    listening = false;
+    micBtn.classList.remove('listening');
+    updateConfirm();
+  };
+  listening = true;
+  micBtn.classList.add('listening');
+  updateConfirm();
+  recog.start();
+}
+
+function stopListening() {
+  if (recog && listening) recog.stop();
+}
+
+if (SpeechRec) {
+  micBtn.addEventListener('click', () => listening ? stopListening() : startListening());
+} else {
+  // No speech support: the button falls back to a plain add button.
+  micBtn.textContent = '+';
+  micBtn.type = 'submit';
+  micBtn.setAttribute('aria-label', 'Add task');
+}
 
 addForm.addEventListener('submit', e => {
   e.preventDefault();
+  stopListening();
   const text = taskInput.value.trim();
   if (!text) return;
   addTask(text, priorityActive);
@@ -448,7 +508,7 @@ addForm.addEventListener('submit', e => {
   priorityActive = false;
   priorityToggle.classList.remove('active');
   priorityToggle.setAttribute('aria-pressed', 'false');
-  taskInput.focus();
+  updateConfirm();
 });
 
 prevBtn.addEventListener('click', () => { viewingKey = addDays(viewingKey, -1); render(); });

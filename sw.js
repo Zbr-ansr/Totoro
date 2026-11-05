@@ -1,4 +1,4 @@
-const CACHE_NAME = 'totoro-v6';
+const CACHE_NAME = 'totoro-v7';
 const CORE_FILES = [
   './',
   './index.html',
@@ -10,7 +10,7 @@ const CORE_FILES = [
 
 self.addEventListener('install', event => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then(cache => cache.addAll(CORE_FILES))
+    caches.open(CACHE_NAME).then(cache => cache.addAll(CORE_FILES.map(u => new Request(u, { cache: 'reload' }))))
   );
   self.skipWaiting();
 });
