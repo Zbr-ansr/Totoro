@@ -1,12 +1,14 @@
 // ===================================================================
-// Totoro — daily checklist with 2-device sync via Firebase Firestore
+// Totoro — daily checklist, saved on the device and in the owner's private
+// Firestore list once signed in
 // ===================================================================
 
 // ---------- firebase setup ----------
 // Paste your Firebase project's config here (Firebase console > Project
 // settings > General > Your apps > SDK setup and configuration).
 // This is safe to keep in client code — it is not a secret. The Firestore
-// security rule scoped to LIST_ID is what actually restricts access.
+// security rule, which only lets the owner's signed-in account through, is
+// what actually restricts access.
 const firebaseConfig = {
   apiKey: "AIzaSyAaXLXZSngTLHr6-S6cR4tFSor9rWh8aJY",
   authDomain: "totoro-sync.firebaseapp.com",
@@ -17,13 +19,19 @@ const firebaseConfig = {
 };
 const LIST_ID = "afa62523-c587-42f7-b626-4b70908cff4c";
 
-firebase.initializeApp(firebaseConfig);
-const db = firebase.firestore();
-db.enablePersistence().catch(() => {
-  // Fails if multiple tabs are open or the browser doesn't support it —
-  // the app still works, it just won't cache Firestore data across restarts.
-});
-const listDocRef = db.collection('lists').doc(LIST_ID);
+// If Google's library can't be loaded (bad connection), the app still opens
+// and works from the tasks stored on this device.
+let auth = null, db = null, listDocRef = null;
+if (typeof firebase !== 'undefined' && firebase.auth && firebase.firestore) {
+  firebase.initializeApp(firebaseConfig);
+  auth = firebase.auth();
+  db = firebase.firestore();
+  db.enablePersistence().catch(() => {
+    // Fails if multiple tabs are open or the browser doesn't support it —
+    // the app still works, it just won't cache Firestore data across restarts.
+  });
+  listDocRef = db.collection('lists').doc(LIST_ID);
+}
 
 // ---------- local cache (flat task map) ----------
 // Every task is stored once, keyed by id, instead of nested in per-day
@@ -96,8 +104,9 @@ function applyMigration(tasks, today) {
   Object.values(tasks).forEach(t => {
     if (t.deleted) return;
     if (t.bucketDate < today && !t.done) {
+      // modifiedAt is left alone: carrying a task forward is not an edit, and
+      // must never beat a newer tick or delete made on another device.
       t.bucketDate = today;
-      t.modifiedAt = Date.now();
       changed = true;
     }
   });
@@ -160,6 +169,12 @@ function mergeTaskMaps(a, b) {
     else merged[id] = x || y;
   });
   return merged;
+}
+
+// True if this device has a task, or a newer version of one, that the cloud lacks.
+function needsUpload(local, remote) {
+  return Object.keys(local).some(id =>
+    !remote[id] || local[id].modifiedAt > remote[id].modifiedAt);
 }
 
 // ---------- highlighting ----------
@@ -366,8 +381,14 @@ function commitLocal() {
 }
 
 // ---------- sync ----------
+// Nothing is read from or written to the cloud until the owner signs in.
+let user = null;
+let unsubscribe = null;
 let pushTimer = null;
+
 function schedulePush() {
+  if (!user) return;
+  setCloudStatus('saving');
   clearTimeout(pushTimer);
   pushTimer = setTimeout(pushToServer, 500);
 }
@@ -375,56 +396,140 @@ function schedulePush() {
 // Flush any pending push immediately if the app is backgrounded/closed, so
 // a task added right before switching apps doesn't just sit unsynced.
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden' && pushTimer) {
-    clearTimeout(pushTimer);
-    pushToServer();
-  }
+  if (document.visibilityState === 'hidden' && pushTimer) pushToServer();
 });
+
+function onCloudError(err) {
+  console.error('Totoro sync:', err);
+  if (!user) return;
+  if (err.code === 'permission-denied') { setCloudStatus('denied'); return; }
+  setCloudStatus('unsaved');
+  clearTimeout(pushTimer);
+  pushTimer = setTimeout(pushToServer, 30000);
+}
 
 // Merge-based write: reads whatever is currently on the server inside a
 // transaction, merges it with the local map (per task, newest wins), and
 // writes the merged result back. This can never silently discard the other
 // device's changes the way a plain "set(localData)" would.
 function pushToServer() {
+  clearTimeout(pushTimer);
+  pushTimer = null;
+  if (!user) return;
+  let sent;
   db.runTransaction(async (tx) => {
     const snap = await tx.get(listDocRef);
     const remote = (snap.exists && snap.data().tasks) || {};
-    const merged = mergeTaskMaps(tasksMap, remote);
-    tx.set(listDocRef, { tasks: merged, updatedAt: Date.now() });
-  }).catch(err => console.error('Totoro sync: push failed', err));
+    sent = JSON.parse(JSON.stringify(mergeTaskMaps(tasksMap, remote)));
+    tx.set(listDocRef, { tasks: sent, updatedAt: Date.now() });
+  }).then(() => {
+    if (user && !needsUpload(tasksMap, sent)) setCloudStatus('saved');
+  }).catch(onCloudError);
 }
 
 function subscribeToServer() {
-  listDocRef.onSnapshot(snap => {
+  // includeMetadataChanges: also fires on reconnecting after being offline,
+  // which is when tasks added offline need uploading.
+  unsubscribe = listDocRef.onSnapshot({ includeMetadataChanges: true }, snap => {
+    const fresh = !snap.metadata.fromCache;
     if (!snap.exists) {
       // Nothing on the server yet — seed it, but only once we're sure this
       // isn't just a stale local guess before the first real read landed.
-      if (!snap.metadata.fromCache) schedulePush();
+      if (fresh) schedulePush();
       return;
     }
 
     const remote = snap.data().tasks || {};
     tasksMap = mergeTaskMaps(tasksMap, remote);
+    // Only ever prune once this snapshot is confirmed to be the real,
+    // current server state — never on a possibly-stale cached snapshot.
+    const pruned = fresh && maybeRunMigrationAndPrune(tasksMap);
+    applyMigration(tasksMap, todayKey());
     saveLocalTasks(tasksMap);
     data = deriveDayBuckets(tasksMap);
     render();
 
-    // Only ever migrate/prune (i.e. only ever decide a task should move
-    // days or be dropped) once this snapshot is confirmed to be the real,
-    // current server state — never on a possibly-stale cached snapshot.
-    // This is what stops completed tasks from getting caught up in
-    // migration: a stale snapshot can no longer make a task look
-    // unfinished again, because merge already prefers whichever copy has
-    // the newer modifiedAt.
-    if (!snap.metadata.fromCache) {
-      if (maybeRunMigrationAndPrune(tasksMap)) {
-        saveLocalTasks(tasksMap);
-        data = deriveDayBuckets(tasksMap);
-        render();
-        schedulePush();
-      }
-    }
-  }, err => console.error('Totoro sync: listener error', err));
+    if (!fresh) setCloudStatus('offline');
+    else if (pruned || needsUpload(tasksMap, remote)) schedulePush();
+    else setCloudStatus('saved');
+  }, onCloudError);
+}
+
+// ---------- sign-in ----------
+const cloudBtn = document.getElementById('cloudBtn');
+const signDialog = document.getElementById('signDialog');
+const signForm = document.getElementById('signForm');
+const signedIn = document.getElementById('signedIn');
+const signEmail = document.getElementById('signEmail');
+const signPassword = document.getElementById('signPassword');
+const signError = document.getElementById('signError');
+const signSubmit = document.getElementById('signSubmit');
+
+const CLOUD_TEXT = {
+  unavailable: 'Saved on this device only',
+  signedout: 'Saved on this device only · Sign in',
+  connecting: 'Connecting…',
+  saving: 'Saving to cloud…',
+  saved: 'Saved to cloud',
+  offline: 'Offline · will save to cloud later',
+  unsaved: 'Not in the cloud yet · will retry',
+  denied: 'This account can’t open the list'
+};
+function setCloudStatus(state) {
+  cloudBtn.textContent = CLOUD_TEXT[state];
+  cloudBtn.dataset.state = state;
+}
+
+function signInMessage(code) {
+  if (code === 'auth/network-request-failed') return 'No internet. Try again when connected.';
+  if (code === 'auth/too-many-requests') return 'Too many tries. Wait a few minutes.';
+  if (/credential|password|user-not-found|invalid-email|user-disabled/.test(code)) return 'Wrong email or password.';
+  return 'Could not sign in. ' + code;
+}
+
+cloudBtn.addEventListener('click', () => {
+  if (!auth) return;
+  signForm.hidden = !!user;
+  signedIn.hidden = !user;
+  document.getElementById('signedInAs').textContent = user ? user.email : '';
+  signError.textContent = '';
+  signDialog.showModal();
+});
+document.querySelectorAll('.sign-close').forEach(b =>
+  b.addEventListener('click', () => signDialog.close()));
+
+signForm.addEventListener('submit', async e => {
+  e.preventDefault();
+  signSubmit.disabled = true;
+  signError.textContent = '';
+  try {
+    await auth.signInWithEmailAndPassword(signEmail.value.trim(), signPassword.value);
+    signDialog.close();
+  } catch (err) {
+    signError.textContent = signInMessage(err.code || '');
+  } finally {
+    signPassword.value = '';
+    signSubmit.disabled = false;
+  }
+});
+
+// Signing out stops cloud saving. Tasks on this device are kept.
+document.getElementById('signOut').addEventListener('click', () => {
+  signDialog.close();
+  auth.signOut();
+});
+
+function startCloud() {
+  if (!auth) { setCloudStatus('unavailable'); return; }
+  auth.onAuthStateChanged(u => {
+    if (unsubscribe) { unsubscribe(); unsubscribe = null; }
+    clearTimeout(pushTimer);
+    pushTimer = null;
+    user = u;
+    if (!u) { setCloudStatus('signedout'); return; }
+    setCloudStatus('connecting');
+    subscribeToServer();
+  });
 }
 
 // ---------- events ----------
@@ -518,7 +623,7 @@ nextBtn.addEventListener('click', () => {
 
 // ---------- boot ----------
 render();
-subscribeToServer();
+startCloud();
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
@@ -531,6 +636,8 @@ if ('serviceWorker' in navigator) {
   let refreshed = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (refreshed) return;
+    // Never wipe something half-typed; the update applies on the next open.
+    if (taskInput.value || signDialog.open) return;
     refreshed = true;
     window.location.reload();
   });
