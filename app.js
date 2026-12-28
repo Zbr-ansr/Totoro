@@ -40,7 +40,6 @@ if (typeof firebase !== 'undefined' && firebase.auth && firebase.firestore) {
 // (two devices editing different tasks in the same array produce a
 // conflict), but individual records keyed by id + a modified timestamp can.
 const LOCAL_KEY = 'totoroTasksV2';
-const MIGRATION_KEY = 'totoroLastMigrated';
 
 function loadLocalTasks() {
   try { return JSON.parse(localStorage.getItem(LOCAL_KEY)) || {}; }
@@ -114,24 +113,6 @@ function applyMigration(tasks, today) {
   return changed;
 }
 
-// Keeps the synced document small: drop completed tasks and deleted
-// tombstones once they're more than 14 days old.
-function pruneOld(tasks, today) {
-  const cutoffDay = addDays(today, -14);
-  const cutoffMs = Date.now() - 14 * 24 * 60 * 60 * 1000;
-  let changed = false;
-  Object.keys(tasks).forEach(id => {
-    const t = tasks[id];
-    const doneAndOld = t.done && !t.deleted && t.bucketDate < cutoffDay;
-    const staleTombstone = t.deleted && t.modifiedAt < cutoffMs;
-    if (doneAndOld || staleTombstone) {
-      delete tasks[id];
-      changed = true;
-    }
-  });
-  return changed;
-}
-
 // Local-only, instant-paint pass — no cloud read or write, so it can never
 // overwrite the other device's data. Safe to call on every boot before the
 // network has responded at all.
@@ -140,19 +121,6 @@ function migrateInPlace() {
   applyMigration(tasks, todayKey());
   saveLocalTasks(tasks);
   return tasks;
-}
-
-// Runs the "official" migration + prune at most once per calendar day per
-// device, and only against a confirmed server-fresh merge — see
-// subscribeToServer(). This is what stops a delayed/stale sync event from
-// re-triggering migration logic on data that looks older than it is.
-function maybeRunMigrationAndPrune(tasks) {
-  const today = todayKey();
-  if (localStorage.getItem(MIGRATION_KEY) === today) return false;
-  const a = applyMigration(tasks, today);
-  const b = pruneOld(tasks, today);
-  localStorage.setItem(MIGRATION_KEY, today);
-  return a || b;
 }
 
 // ---------- merge ----------
@@ -386,6 +354,7 @@ function commitLocal() {
 let user = null;
 let unsubscribe = null;
 let pushTimer = null;
+let lastError = '';  // why the last save failed, until one works
 
 function schedulePush() {
   if (!user) return;
@@ -400,32 +369,83 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden' && pushTimer) pushToServer();
 });
 
+const RETRY_DELAY = 30000;
+const SAVE_TIMEOUT = 20000;
+
 function onCloudError(err) {
   console.error('Totoro sync:', err);
   if (!user) return;
   if (err.code === 'permission-denied') { setCloudStatus('denied'); return; }
-  setCloudStatus('unsaved');
+  lastError = err.code || 'unknown';
+  setCloudStatus('unsaved', lastError);
   clearTimeout(pushTimer);
-  pushTimer = setTimeout(pushToServer, 30000);
+  pushTimer = setTimeout(pushToServer, RETRY_DELAY);
 }
 
-// Merge-based write: reads whatever is currently on the server inside a
-// transaction, merges it with the local map (per task, newest wins), and
-// writes the merged result back. This can never silently discard the other
-// device's changes the way a plain "set(localData)" would.
-function pushToServer() {
+function markSaved() {
+  lastError = '';
+  setCloudStatus('saved');
+}
+
+function showNotConnected() {
+  if (lastError && navigator.onLine) setCloudStatus('unsaved', lastError);
+  else setCloudStatus('offline');
+}
+
+function restartConnection() {
+  db.disableNetwork().then(() => db.enableNetwork()).catch(() => {});
+}
+
+// Sends only the tasks that are newer here than in the last copy confirmed by
+// the server; every other task in the cloud is left alone. It uses the
+// connection that already delivers updates. (A transaction needs separate
+// requests, and when one of those got no answer it blocked all saving.)
+// While offline nothing is sent: on reconnecting, the server's copy is merged
+// in first, so an old offline edit can't overwrite a newer one.
+let serverTasks = null;  // last copy confirmed by the server; null while offline
+let inflight = null;     // a write that has not been confirmed yet
+let pushId = 0;          // only the newest attempt may report its result
+
+function sendChanges() {
+  const known = inflight ? { ...serverTasks, ...inflight.sent } : serverTasks;
+  if (inflight && !needsUpload(tasksMap, known)) return inflight.done;
+  const sent = {};
+  Object.keys(tasksMap).forEach(id => {
+    if (!serverTasks[id] || tasksMap[id].modifiedAt > serverTasks[id].modifiedAt) sent[id] = { ...tasksMap[id] };
+  });
+  // Never send an empty map: a merge would take it as "replace all tasks with none".
+  if (!Object.keys(sent).length) return Promise.resolve();
+  const write = { sent };
+  write.done = listDocRef.set({ tasks: sent, updatedAt: Date.now() }, { merge: true })
+    .finally(() => { if (inflight === write) inflight = null; });
+  inflight = write;
+  return write.done;
+}
+
+async function pushToServer() {
   clearTimeout(pushTimer);
   pushTimer = null;
   if (!user) return;
-  let sent;
-  db.runTransaction(async (tx) => {
-    const snap = await tx.get(listDocRef);
-    const remote = (snap.exists && snap.data().tasks) || {};
-    sent = JSON.parse(JSON.stringify(mergeTaskMaps(tasksMap, remote)));
-    tx.set(listDocRef, { tasks: sent, updatedAt: Date.now() });
-  }).then(() => {
-    if (user && !needsUpload(tasksMap, sent)) setCloudStatus('saved');
-  }).catch(onCloudError);
+  if (!serverTasks) {
+    showNotConnected();
+    if (lastError) {
+      restartConnection();
+      pushTimer = setTimeout(pushToServer, RETRY_DELAY);
+    }
+    return;
+  }
+  const id = ++pushId;
+  setCloudStatus('saving');
+  try {
+    await withTimeout(sendChanges(), SAVE_TIMEOUT);
+  } catch (err) {
+    if (id !== pushId) return;
+    onCloudError(err);
+    // No answer: restart the connection so the waiting write is sent again.
+    if (err.code === 'app/timeout') restartConnection();
+    return;
+  }
+  if (user && id === pushId) markSaved();
 }
 
 function subscribeToServer() {
@@ -433,27 +453,28 @@ function subscribeToServer() {
   // which is when tasks added offline need uploading.
   unsubscribe = listDocRef.onSnapshot({ includeMetadataChanges: true }, snap => {
     const fresh = !snap.metadata.fromCache;
+    // A copy that still holds our own unconfirmed write proves nothing yet.
+    const pending = snap.metadata.hasPendingWrites;
+    if (!fresh) serverTasks = null;
+    else if (!pending) serverTasks = (snap.exists && snap.data().tasks) || {};
     if (!snap.exists) {
       // Nothing on the server yet — seed it, but only once we're sure this
       // isn't just a stale local guess before the first real read landed.
       if (fresh) schedulePush();
-      else setCloudStatus('offline');
+      else showNotConnected();
       return;
     }
 
     const remote = snap.data().tasks || {};
     tasksMap = mergeTaskMaps(tasksMap, remote);
-    // Only ever prune once this snapshot is confirmed to be the real,
-    // current server state — never on a possibly-stale cached snapshot.
-    const pruned = fresh && maybeRunMigrationAndPrune(tasksMap);
     applyMigration(tasksMap, todayKey());
     saveLocalTasks(tasksMap);
     data = deriveDayBuckets(tasksMap);
     render();
 
-    if (!fresh) setCloudStatus('offline');
-    else if (pruned || needsUpload(tasksMap, remote)) schedulePush();
-    else setCloudStatus('saved');
+    if (!fresh) showNotConnected();
+    else if (needsUpload(tasksMap, remote)) schedulePush();
+    else if (!pending) markSaved();
   }, onCloudError);
 }
 
@@ -481,10 +502,10 @@ const CLOUD_TEXT = {
   unsaved: 'Not in the cloud yet · will retry',
   denied: 'This account can’t open the list'
 };
-function setCloudStatus(state) {
+function setCloudStatus(state, reason) {
   cloudBtn.textContent = CLOUD_TEXT[state];
   cloudBtn.dataset.state = state;
-  signedInStatus.textContent = CLOUD_TEXT[state];
+  signedInStatus.textContent = CLOUD_TEXT[state] + (reason ? ` (reason: ${reason})` : '');
   signedInStatus.dataset.state = state;
 }
 
@@ -525,6 +546,7 @@ cloudBtn.addEventListener('click', () => {
   signedInTitle.textContent = 'You are signed in';
   signError.textContent = '';
   showSignPanel();
+  if (user && cloudBtn.dataset.state === 'unsaved') pushToServer(); // try again now
   signDialog.showModal();
 });
 document.querySelectorAll('.sign-close').forEach(b =>
@@ -571,6 +593,10 @@ function onUser(u) {
   if (unsubscribe) { unsubscribe(); unsubscribe = null; }
   clearTimeout(pushTimer);
   pushTimer = null;
+  pushId++;
+  serverTasks = null;
+  inflight = null;
+  lastError = '';
   user = u;
   if (u) {
     setCloudStatus('connecting');
