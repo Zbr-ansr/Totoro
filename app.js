@@ -22,14 +22,15 @@ const LIST_ID = "afa62523-c587-42f7-b626-4b70908cff4c";
 // If Google's library can't be loaded (bad connection), the app still opens
 // and works from the tasks stored on this device.
 let auth = null, db = null, listDocRef = null;
+// On some phones the browser's IndexedDB database never answers, which froze
+// sign-in. Hiding it from this page makes Firebase keep the login in
+// localStorage instead. Tasks are in localStorage already, so nothing is lost.
+try { Object.defineProperty(window, 'indexedDB', { value: undefined, configurable: true }); } catch {}
+
 if (typeof firebase !== 'undefined' && firebase.auth && firebase.firestore) {
   firebase.initializeApp(firebaseConfig);
   auth = firebase.auth();
   db = firebase.firestore();
-  db.enablePersistence().catch(() => {
-    // Fails if multiple tabs are open or the browser doesn't support it —
-    // the app still works, it just won't cache Firestore data across restarts.
-  });
   listDocRef = db.collection('lists').doc(LIST_ID);
 }
 
@@ -436,6 +437,7 @@ function subscribeToServer() {
       // Nothing on the server yet — seed it, but only once we're sure this
       // isn't just a stale local guess before the first real read landed.
       if (fresh) schedulePush();
+      else setCloudStatus('offline');
       return;
     }
 
@@ -464,11 +466,15 @@ const signEmail = document.getElementById('signEmail');
 const signPassword = document.getElementById('signPassword');
 const signError = document.getElementById('signError');
 const signSubmit = document.getElementById('signSubmit');
+const signedInTitle = document.getElementById('signedInTitle');
+const signedInStatus = document.getElementById('signedInStatus');
+const SIGN_IN_TIMEOUT = 20000;
 
 const CLOUD_TEXT = {
   unavailable: 'Saved on this device only',
   signedout: 'Saved on this device only · Sign in',
-  connecting: 'Connecting…',
+  checking: 'Checking sign-in…',
+  connecting: 'Signed in · checking your list…',
   saving: 'Saving to cloud…',
   saved: 'Saved to cloud',
   offline: 'Offline · will save to cloud later',
@@ -478,21 +484,47 @@ const CLOUD_TEXT = {
 function setCloudStatus(state) {
   cloudBtn.textContent = CLOUD_TEXT[state];
   cloudBtn.dataset.state = state;
+  signedInStatus.textContent = CLOUD_TEXT[state];
+  signedInStatus.dataset.state = state;
+}
+
+// "Network failed" can mean no internet, or a VPN, ad blocker or network that
+// blocks only Google's sign-in server. Check which before blaming the internet.
+async function networkMessage() {
+  if (!navigator.onLine) return 'Your phone is offline. Try again when connected.';
+  try {
+    await withTimeout(fetch('https://identitytoolkit.googleapis.com/', { mode: 'no-cors', cache: 'no-store' }), 8000);
+    return 'Sign-in took too long. Your internet is fine; please try again.';
+  } catch {
+    return 'This connection can’t reach Google’s sign-in server. Turn off any VPN or ad blocker, or switch between Wi-Fi and mobile data.';
+  }
+}
+
+function withTimeout(promise, ms) {
+  let timer;
+  return Promise.race([promise, new Promise((_, reject) => {
+    timer = setTimeout(() => reject({ code: 'app/timeout' }), ms);
+  })]).finally(() => clearTimeout(timer));
 }
 
 function signInMessage(code) {
-  if (code === 'auth/network-request-failed') return 'No internet. Try again when connected.';
+  if (code === 'auth/network-request-failed' || code === 'app/timeout') return networkMessage();
   if (code === 'auth/too-many-requests') return 'Too many tries. Wait a few minutes.';
   if (/credential|password|user-not-found|invalid-email|user-disabled/.test(code)) return 'Wrong email or password.';
   return 'Could not sign in. ' + code;
 }
 
-cloudBtn.addEventListener('click', () => {
-  if (!auth) return;
+function showSignPanel() {
   signForm.hidden = !!user;
   signedIn.hidden = !user;
   document.getElementById('signedInAs').textContent = user ? user.email : '';
+}
+
+cloudBtn.addEventListener('click', () => {
+  if (!auth) return;
+  signedInTitle.textContent = 'You are signed in';
   signError.textContent = '';
+  showSignPanel();
   signDialog.showModal();
 });
 document.querySelectorAll('.sign-close').forEach(b =>
@@ -501,15 +533,20 @@ document.querySelectorAll('.sign-close').forEach(b =>
 signForm.addEventListener('submit', async e => {
   e.preventDefault();
   signSubmit.disabled = true;
+  signSubmit.textContent = 'Signing in…';
   signError.textContent = '';
   try {
-    await auth.signInWithEmailAndPassword(signEmail.value.trim(), signPassword.value);
-    signDialog.close();
-  } catch (err) {
-    signError.textContent = signInMessage(err.code || '');
-  } finally {
+    const result = await withTimeout(
+      auth.signInWithEmailAndPassword(signEmail.value.trim(), signPassword.value), SIGN_IN_TIMEOUT);
     signPassword.value = '';
+    signedInTitle.textContent = '✓ Signed in';
+    onUser(result.user);
+  } catch (err) {
+    // The password is kept, so a failed try can be corrected and repeated.
+    signError.textContent = await signInMessage(err.code || '');
+  } finally {
     signSubmit.disabled = false;
+    signSubmit.textContent = 'Sign in';
   }
 });
 
@@ -521,15 +558,27 @@ document.getElementById('signOut').addEventListener('click', () => {
 
 function startCloud() {
   if (!auth) { setCloudStatus('unavailable'); return; }
-  auth.onAuthStateChanged(u => {
-    if (unsubscribe) { unsubscribe(); unsubscribe = null; }
-    clearTimeout(pushTimer);
-    pushTimer = null;
-    user = u;
-    if (!u) { setCloudStatus('signedout'); return; }
+  setCloudStatus('checking');
+  // Never leave the line stuck: offer sign-in if the check doesn't finish.
+  const giveUp = setTimeout(() => { if (!user) setCloudStatus('signedout'); }, 5000);
+  auth.onAuthStateChanged(u => { clearTimeout(giveUp); onUser(u); });
+}
+
+let started = false;
+function onUser(u) {
+  if (started && (u && u.uid) === (user && user.uid)) return;
+  started = true;
+  if (unsubscribe) { unsubscribe(); unsubscribe = null; }
+  clearTimeout(pushTimer);
+  pushTimer = null;
+  user = u;
+  if (u) {
     setCloudStatus('connecting');
     subscribeToServer();
-  });
+  } else {
+    setCloudStatus('signedout');
+  }
+  if (signDialog.open) showSignPanel();
 }
 
 // ---------- events ----------
